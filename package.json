@@ -1,0 +1,25 @@
+{
+  "name": "pdf-get-info",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/VIREN2779/PDF-get-info.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/VIREN2779/PDF-get-info/issues"
+  },
+  "homepage": "https://github.com/VIREN2779/PDF-get-info#readme",
+  "dependencies": {
+    "@napi-rs/canvas": "^1.0.1",
+    "pdfjs-dist": "^6.0.227"
+  }
+}
