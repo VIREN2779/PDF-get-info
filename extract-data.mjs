@@ -10,25 +10,20 @@ import { tmpdir } from "os";
 // If tesseract.exe is not in PATH, put the full path here:
 // e.g.  "C:\\Program Files\\Tesseract-OCR\\tesseract.exe"
 const TESSERACT_CMD = "tesseract";
+const PDF_SCALE = 3;
 
-// PDF render scale — higher = better OCR accuracy, slower
-const PDF_SCALE = 2.5;
+function q(p) {
+  return `"${p}"`;
+}
 
-// ─── Helpers ──────────────────────────────────────────────────────────────────
+function runOcr(pngPath, ocrBase, psm) {
+  execSync(
+    `${q(TESSERACT_CMD)} ${q(pngPath)} ${q(ocrBase)} --psm ${psm}`,
+    { stdio: "pipe" }
+  );
 
-function q(p) { return `"${p}"`; }
-
-// ─── OCR character correction ─────────────────────────────────────────────────
-//
-// Shipping label fonts make these pairs visually identical to Tesseract:
-//   0 ↔ o/O    5 ↔ s    2 ↔ z    1 ↔ l/i/I
-//
-// fixInvoiceId : Invoice IDs are all-uppercase alphanumeric.
-//   Lowercase from OCR = definitely a misread.
-//   o→0, s→5, z→2, l/i→1. Uppercase letters stay (Tesseract was confident).
-//
-// fixSkuCode   : Product SKUs never use letters O or I (too ambiguous).
-//   Replace O→0 and I→1 unconditionally in the SKU segment only.
+  return readFileSync(ocrBase + ".txt", "utf8");
+}
 
 function fixInvoiceId(token) {
   return [...token].map(ch => {
@@ -38,51 +33,80 @@ function fixInvoiceId(token) {
     if (ch === "l") return "1";
     if (ch === "i") return "1";
     return ch.toUpperCase();
-  }).join("");
-}
-
-function fixSkuCode(sku) {
-  return [...sku].map(ch => {
-    if (ch === "O" || ch === "o") return "0";
-    if (ch === "I" || ch === "i") return "1";
-    if (ch === "l") return "1";
-    return ch.toUpperCase();
-  }).join("");
+  })
+    .join("");
 }
 
 function fixItemDescription(raw) {
-  const cleaned = raw
-    .trim()
-    .replace(/^\d+\s+/, "")          // remove leading row index "1 "
-    .replace(/\|(\d+)\|/g, " $1 ")   // |1| quantity → " 1 "
-    .replace(/\|/g, " ")
-    .replace(/_/g, " ")
-    .replace(/\r?\n+/g, " ")
-    .replace(/\s{2,}/g, " ")
+  return raw
+    .replace(/^\d+\s+/, "")
+    .replace(/\|\s+/g, "|")
+    .replace(/\s+\|/g, "|")
+    .replace(/\s+/g, " ")
     .trim();
-
-  // Apply SKU correction only to the first token (product code before first space)
-  const spaceIdx = cleaned.search(/\s/);
-  if (spaceIdx === -1) return fixSkuCode(cleaned);
-  const sku = fixSkuCode(cleaned.slice(0, spaceIdx));
-  const rest = cleaned.slice(spaceIdx).trim();
-  return `${sku} ${rest}`;
 }
 
-// ─── Step 1: Validate input ───────────────────────────────────────────────────
+function extractItemDescription(layoutText) {
+  const lines = layoutText
+    .split(/\r?\n/)
+    .map(x => x.trim())
+    .filter(Boolean);
+
+  const itemIndex = lines.findIndex(line =>
+    /item\s+description/i.test(line)
+  );
+
+  if (itemIndex === -1) {
+    return null;
+  }
+
+  const collected = [];
+
+  for (let i = itemIndex + 1; i < lines.length; i++) {
+    const line = lines[i];
+
+    if (
+      /^(HSN|Qty|Quantity|Taxable|CGST|SGST|IGST|Total|Amazon|VERIFIED|STVT|MBOX|MSTA|VLSD)$/i.test(
+        line
+      )
+    ) {
+      break;
+    }
+
+    // skip row number column
+    if (line === "1") {
+      continue;
+    }
+
+    // stop when OCR reaches next table/garbage section
+    if (
+      /STVT|MBOX|MSTA|VLSD|\[\w+/i.test(line)
+    ) {
+      break;
+    }
+
+    collected.push(line);
+
+    // invoice description usually spans 2 lines
+    if (collected.length >= 2) {
+      break;
+    }
+  }
+
+  if (!collected.length) {
+    return null;
+  }
+
+  return fixItemDescription(
+    collected.join(" ")
+  );
+}
 
 const pdfPath = process.argv[2];
 if (!pdfPath) {
-  console.error("Usage: node extract-invoice.mjs <path-to-pdf>");
+  console.error("Usage: node extract-invoice.mjs file.pdf");
   process.exit(1);
 }
-
-// logSection("Amazon Shipping Label — Invoice Extractor");
-// log("Input PDF", pdfPath);
-
-// ─── Step 2: Render PDF → PNG via pdfjs-dist (no Poppler required) ───────────
-
-// log("Step", `Rendering PDF page to PNG (scale ${PDF_SCALE}x)...`);
 
 const pdfData = new Uint8Array(readFileSync(pdfPath));
 
@@ -96,81 +120,98 @@ const pdfDoc = await pdfjsLib.getDocument({
   useSystemFonts: true,
 }).promise;
 
-const page = await pdfDoc.getPage(1);
-const viewport = page.getViewport({ scale: PDF_SCALE });
-const canvas = createCanvas(viewport.width, viewport.height);
-const ctx = canvas.getContext("2d");
+for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum++) {
+  const page = await pdfDoc.getPage(pageNum);
 
-await page.render({ canvasContext: ctx, viewport }).promise;
+  const textContent = await page.getTextContent();
 
-const tmpDir = mkdtempSync(join(tmpdir(), "invoice-"));
-const pngPath = join(tmpDir, "page.png");
-writeFileSync(pngPath, canvas.toBuffer("image/png"));
+  const text = textContent.items
+    .map((x) => x.str)
+    .join(" ")
+    .replace(/\s+/g, " ");
 
-// log("PNG created", pngPath);
+  // ====================================================
+  // SHIPPING LABEL PAGE
+  // ====================================================
 
-// ─── Step 3: Dual OCR pass ────────────────────────────────────────────────────
-//
-// We run Tesseract twice with different page segmentation modes:
-//
-//   --psm 11 (sparse text):  best for Invoice ID — ignores layout, finds text
-//                             anywhere, gives better accuracy on the ID token.
-//
-//   --psm 3  (auto layout):  best for Item Description — preserves row order
-//                             in the item table so lines come out in sequence.
+  const orderIdMatch = text.match(
+    /Order\s*Id\s*:?\s*([A-Z0-9]+)/i
+  );
 
-// log("Step", "Running Tesseract OCR (two passes)...");
+  if (orderIdMatch) {
+    const orderId = orderIdMatch[1];
 
-function runOcr(pngPath, ocrBase, psm) {
+    const skuMatch = text.match(
+      /\b[A-Z0-9_]+\s+([A-Z0-9_-]+)\s+\d+\s+\d+\b/
+    );
+
+    const skuId = skuMatch?.[1] ?? "NOT FOUND";
+
+    console.log(`\n========== PAGE ${pageNum} ==========`);
+
+    console.log("Order Id :", orderId);
+    console.log("SKU ID   :", skuId);
+
+    continue;
+  }
+
+  // ====================================================
+  // OCR FALLBACK FOR INVOICE PAGE
+  // ====================================================
+
+  const viewport = page.getViewport({ scale: PDF_SCALE });
+  const canvas = createCanvas(viewport.width, viewport.height);
+  const ctx = canvas.getContext("2d");
+
+  await page.render({canvasContext: ctx,viewport}).promise;
+
+  const tmpDir = mkdtempSync(join(tmpdir(), `invoice-${pageNum}-`));
+
   try {
-    execSync(`${q(TESSERACT_CMD)} ${q(pngPath)} ${q(ocrBase)} --psm ${psm}`, {
-      stdio: "pipe",
+    const pngPath = join(tmpDir, "page.png");
+
+    writeFileSync(
+      pngPath,
+      canvas.toBuffer("image/png")
+    );
+
+    const sparseText = runOcr(
+      pngPath,
+      join(tmpDir, "ocr11"),
+      11
+    );
+
+    const layoutText = runOcr(
+      pngPath,
+      join(tmpDir, "ocr3"),
+      3
+    );
+
+    const invoiceMatch = sparseText.match(
+      /INVOICE\s+ID\s*[:|]?\s*([A-Za-z0-9]+)/i
+    );
+
+    const invoiceId = invoiceMatch
+      ? fixInvoiceId(invoiceMatch[1])
+      : null;
+
+    const itemDescription = extractItemDescription(layoutText);
+
+    console.log(`\n========== PAGE ${pageNum} ==========`);
+
+    console.log(
+      "Invoice ID      :",
+      invoiceId ?? "NOT FOUND"
+    );
+
+    console.log(
+      "Item Description:",
+      itemDescription ?? "NOT FOUND"
+    );
+  } finally {
+    rmSync(tmpDir, {
+      recursive: true,
+      force: true,
     });
-    return readFileSync(ocrBase + ".txt", "utf-8");
-  } catch (err) {
-    console.error(`\nError: Tesseract (psm ${psm}) failed. Is tesseract in PATH?`);
-    console.error("Download: https://github.com/UB-Mannheim/tesseract/wiki\n");
-    console.error(err.stderr?.toString() || err.message);
-    process.exit(1);
   }
 }
-
-// Pass A: psm 11 — for Invoice ID
-const textSparse = runOcr(pngPath, join(tmpDir, "ocr_p11"), 11);
-
-// Pass B: psm 3 — for Item Description (preserves table row order)
-const textLayout = runOcr(pngPath, join(tmpDir, "ocr_p3"), 3);
-
-// log("Step", "OCR complete — parsing & correcting output...");
-
-// ─── Step 4: Extract & fix Invoice ID (from psm 11 output) ───────────────────
-
-const invoiceIdMatch = textSparse.match(/INVOICE\s+ID\s*[:\|]\s*([A-Za-z0-9]+)/i);
-const invoiceId = invoiceIdMatch
-  ? fixInvoiceId(invoiceIdMatch[1].trim())
-  : null;
-
-// ─── Step 5: Extract & fix Item Description (from psm 3 output) ──────────────
-
-const itemMatch = textLayout.match(
-  /Item\s+description\s*\r?\n+([\s\S]+?)(?:\r?\n\r?\n|\namazon|\nSTVT|VERIFIED|$)/i
-);
-const itemDescription = itemMatch
-  ? fixItemDescription(itemMatch[1])
-  : null;
-
-// ─── Step 6: Log results ──────────────────────────────────────────────────────
-
-// logSection("Extracted Data");
-console.log("Invoice ID      ", invoiceId ?? "NOT FOUND — see Raw OCR below");
-console.log("Item Description", itemDescription ?? "NOT FOUND — see Raw OCR below");
-
-// logSection("Raw OCR — psm 11 (used for Invoice ID)");
-// console.log(textSparse);
-
-// logSection("Raw OCR — psm 3 (used for Item Description)");
-// console.log(textLayout);
-
-// ─── Cleanup ──────────────────────────────────────────────────────────────────
-
-rmSync(tmpDir, { recursive: true, force: true });
